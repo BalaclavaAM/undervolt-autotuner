@@ -62,5 +62,17 @@ namespace Autotuner.Orchestration
             try { return JsonSerializer.Deserialize<SweepState>(File.ReadAllText(path)); }
             catch { return null; }
         }
+
+        // Archiva el state.json anterior a logs/ antes de que un run nuevo lo
+        // sobreescriba — las curvas de sweeps previos son insumo del reporte.
+        public static void ArchiveExisting(string path)
+        {
+            var previous = Load(path);
+            if (previous == null) return;
+            Directory.CreateDirectory(Paths.LogsDir());
+            string dest = Path.Combine(Paths.LogsDir(), $"state-{previous.Phase}-{previous.RunId}.json");
+            File.Copy(path, dest, overwrite: true);
+            Console.WriteLine($"state.json anterior archivado en {dest}");
+        }
     }
 }

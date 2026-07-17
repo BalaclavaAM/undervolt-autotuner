@@ -20,6 +20,7 @@ return args switch
     ["reset"]                => Commands.Reset(),
     ["bench", .. var rest]   => Commands.Bench(rest),
     ["sweep", .. var rest]   => Commands.Sweep(rest),
+    ["validate", .. var rest] => Commands.Validate(rest),
     ["resume"]               => SweepRunner.Resume(),
     _                        => Commands.Usage(),
 };
@@ -41,6 +42,9 @@ static class Commands
         Console.WriteLine("                                       Barrido 0→floor: por paso 1 warmup + runs benchmarks → mediana;");
         Console.WriteLine("                                       para en plateau (<2%), error de cómputo o WHEA. Restaura 0 al salir.");
         Console.WriteLine("                                       Defaults: --size 2.5b --floor -40 --step -5 --runs 3");
+        Console.WriteLine("  autotuner validate --offset <N> [--minutes <M>] [--size <S>] [--yes]");
+        Console.WriteLine("                                       Validación larga: cicla núcleo por núcleo (1 thread pineado)");
+        Console.WriteLine("                                       con spot check + WHEA. Defaults: --minutes 60 --size 100m");
         Console.WriteLine("  autotuner resume                     Recuperación post-reboot (lo invoca la Scheduled Task)");
         Console.WriteLine();
         Console.WriteLine("Todos los comandos requieren terminal elevada (admin).");
@@ -269,6 +273,31 @@ static class Commands
             ? "Corrida limpia: sin errores de cómputo ni eventos WHEA."
             : "Corrida NO limpia — revisa el detalle arriba (con offset aplicado esto indica inestabilidad).");
         return run.Clean ? 0 : 1;
+    }
+
+    public static int Validate(string[] rest)
+    {
+        var opt = new ValidateOptions();
+        bool hasOffset = false;
+        for (int i = 0; i < rest.Length; i++)
+        {
+            switch (rest[i])
+            {
+                case "--offset" when i + 1 < rest.Length && int.TryParse(rest[i + 1], out int o):  opt.Offset = o; hasOffset = true; i++; break;
+                case "--minutes" when i + 1 < rest.Length && int.TryParse(rest[i + 1], out int m): opt.Minutes = m; i++; break;
+                case "--size" when i + 1 < rest.Length: opt.Size = rest[++i]; break;
+                case "--yes": opt.SkipConfirm = true; break;
+                default:
+                    Console.WriteLine($"Argumento no reconocido: {rest[i]}");
+                    return Usage();
+            }
+        }
+        if (!hasOffset)
+        {
+            Console.WriteLine("Falta --offset <N> (el valor a validar, p.ej. -20).");
+            return 1;
+        }
+        return ValidateRunner.Run(opt);
     }
 
     public static int Sweep(string[] rest)

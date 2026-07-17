@@ -67,12 +67,13 @@ namespace Autotuner.Orchestration
             }
 
             string statePath = SweepState.DefaultPath();
-            if (SweepState.Load(statePath) is { Phase: "sweep" })
+            if (SweepState.Load(statePath) is { Phase: "sweep" or "validate", CurrentStatus: "testing" })
             {
                 Console.WriteLine();
-                Console.WriteLine($"Ya hay un sweep en curso según {statePath} — corre 'autotuner resume' para cerrarlo o borra el archivo.");
+                Console.WriteLine($"Ya hay un run en curso según {statePath} — corre 'autotuner resume' para cerrarlo o borra el archivo.");
                 return 1;
             }
+            SweepState.ArchiveExisting(statePath);
 
             Console.WriteLine();
             using var smu = new RyzenSmuService();
@@ -366,7 +367,7 @@ namespace Autotuner.Orchestration
                 RecoveryTask.Unregister();
                 return 0;
             }
-            if (state.Phase != "sweep" || state.CurrentStatus != "testing")
+            if ((state.Phase != "sweep" && state.Phase != "validate") || state.CurrentStatus != "testing")
             {
                 Console.WriteLine($"state.json no indica un test en curso (phase={state.Phase}, status={state.CurrentStatus}) — nada que recuperar.");
                 RecoveryTask.Unregister();
@@ -375,26 +376,43 @@ namespace Autotuner.Orchestration
 
             using var logger = new RunLogger(Paths.LogsDir());
             int crashed = state.CurrentOffset ?? 0;
-            var lastOk = state.Results.Where(r => !r.Failed && r.MedianSeconds.HasValue)
-                                      .OrderBy(r => r.MedianSeconds).FirstOrDefault();
 
-            state.Results.Add(new StepResult
+            if (state.Phase == "validate")
             {
-                Offset = crashed,
-                Failed = true,
-                FailReason = "crash/reboot durante el test",
-                CompletedAt = DateTime.Now,
-            });
-            state.CurrentStatus = "idle";
-            state.Phase = "done";
-            state.RecommendedOffset = lastOk?.Offset;
-            state.Conclusion = $"El equipo se reinició probando el offset {crashed}. Límite útil: {FmtOffset(lastOk?.Offset)}. " +
-                               "(El CO volvió a 0 automáticamente con el reboot.)";
+                var vStep = state.Results.FirstOrDefault(r => r.Offset == crashed) ?? new StepResult { Offset = crashed };
+                vStep.Failed = true;
+                vStep.FailReason = "crash/reboot durante la validación";
+                vStep.CompletedAt = DateTime.Now;
+                if (!state.Results.Contains(vStep)) state.Results.Add(vStep);
+                state.CurrentStatus = "idle";
+                state.Phase = "done";
+                state.RecommendedOffset = null;
+                state.Conclusion = $"El equipo se reinició durante la validación del offset {crashed} — ese offset NO es estable. " +
+                                   "Validar el siguiente más conservador (paso de -5 arriba). (El CO volvió a 0 con el reboot.)";
+            }
+            else
+            {
+                var lastOk = state.Results.Where(r => !r.Failed && r.MedianSeconds.HasValue)
+                                          .OrderBy(r => r.MedianSeconds).FirstOrDefault();
+                state.Results.Add(new StepResult
+                {
+                    Offset = crashed,
+                    Failed = true,
+                    FailReason = "crash/reboot durante el test",
+                    CompletedAt = DateTime.Now,
+                });
+                state.CurrentStatus = "idle";
+                state.Phase = "done";
+                state.RecommendedOffset = lastOk?.Offset;
+                state.Conclusion = $"El equipo se reinició probando el offset {crashed}. Límite útil: {FmtOffset(lastOk?.Offset)}. " +
+                                   "(El CO volvió a 0 automáticamente con el reboot.)";
+            }
+
             state.Save(statePath);
             RecoveryTask.Unregister();
 
             logger.LogAndPrint($"Detectado crash durante el offset {crashed} (state.json estaba en 'testing').");
-            logger.LogAndPrint(state.Conclusion);
+            logger.LogAndPrint(state.Conclusion!);
             PrintReport(state);
 
             Console.WriteLine();

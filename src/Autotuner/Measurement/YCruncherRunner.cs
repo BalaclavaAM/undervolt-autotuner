@@ -47,9 +47,14 @@ namespace Autotuner.Measurement
             return (long)(digits * 4.8) + 300_000_000;
         }
 
+        // extraArgs: opciones adicionales del bench (p.ej. "-TD:1 -PF:none" para
+        // single-thread). affinityMask: pin del proceso a CPUs lógicas concretas
+        // (validación núcleo por núcleo); se aplica justo tras el Start, durante
+        // la fase de detección de entorno, antes de que arranque el cómputo.
         public static BenchResult RunBench(
             string exePath, string size, string outputDir,
-            Action<string>? onLine, CancellationToken ct)
+            Action<string>? onLine, CancellationToken ct,
+            string? extraArgs = null, long? affinityMask = null)
         {
             Directory.CreateDirectory(outputDir);
 
@@ -58,7 +63,7 @@ namespace Autotuner.Measurement
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = $"skip-warnings pause:-2 colors:0 status:none priority:2 bench {size} -od:0 -o \"{outputDir}\"",
+                Arguments = $"skip-warnings pause:-2 colors:0 status:none priority:2 bench {size} {extraArgs ?? ""} -od:0 -o \"{outputDir}\"".Replace("  ", " "),
                 WorkingDirectory = Path.GetDirectoryName(exePath)!,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -83,6 +88,11 @@ namespace Autotuner.Measurement
             }
 
             process.Start();
+            if (affinityMask is long mask)
+            {
+                try { process.ProcessorAffinity = (IntPtr)mask; }
+                catch { onLine?.Invoke("[warn] no se pudo fijar la afinidad del proceso"); }
+            }
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             // stdin cerrado: cualquier prompt inesperado (p.ej. warning de memoria

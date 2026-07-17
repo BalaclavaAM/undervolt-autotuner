@@ -34,5 +34,18 @@ namespace Autotuner
             var root = FindRepoRoot() ?? Environment.CurrentDirectory;
             return Path.Combine(root, "logs");
         }
+
+        // Binario Zen 5 directo (sin el launcher y-cruncher.exe): el launcher
+        // spawnea el worker como proceso hijo, así que fijar la afinidad en el
+        // launcher no garantiza pin del cómputo. Invocando el worker directo,
+        // ProcessorAffinity aplica al proceso que calcula.
+        public static string? FindYCruncherWorker()
+        {
+            var root = FindRepoRoot();
+            if (root == null) return null;
+            string binaries = Path.Combine(root, "tools", "y-cruncher", "Binaries");
+            if (!Directory.Exists(binaries)) return null;
+            return Directory.GetFiles(binaries, "*ZN5*.exe").FirstOrDefault();
+        }
     }
 }

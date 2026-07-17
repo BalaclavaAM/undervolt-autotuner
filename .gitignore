@@ -6,3 +6,6 @@ state.json
 
 # Repos de referencia (junctions/clones locales, solo lectura)
 reference/
+
+# Binarios de terceros (y-cruncher viene de reference/corecycler/test_programs)
+tools/

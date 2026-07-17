@@ -217,9 +217,9 @@ static class Commands
         Console.CancelKeyPress += cancelHandler;
 
         using var monitor = new HardwareMonitor();
-        using var sampler = new TelemetrySampler(monitor, onOverTemp: t =>
+        using var sampler = new TelemetrySampler(monitor, onOverTemp: (t, reason) =>
         {
-            logger.LogAndPrint($"[GUARD TÉRMICO] Tctl {t:F1} °C > {TelemetrySampler.DefaultTempAbortC} °C — abortando benchmark.");
+            logger.LogAndPrint($"[GUARD TÉRMICO] {reason} — abortando benchmark.");
             cts.Cancel();
         });
 

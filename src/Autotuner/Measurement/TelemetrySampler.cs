@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Autotuner.Telemetry;
 
 namespace Autotuner.Measurement
@@ -10,16 +11,20 @@ namespace Autotuner.Measurement
         float? MaxClock);
 
     // Muestrea LibreHardwareMonitor en background durante el benchmark y agrega
-    // máximos/promedios. Incluye el guard térmico de CLAUDE.md: si Tctl supera
-    // el umbral dispara onOverTemp (el caller aborta el benchmark).
+    // máximos/promedios. Guard térmico (recalibrado 2026-07-17: el umbral original
+    // de 95 °C instantáneo abortaba corridas sanas en stock, porque Strix Point
+    // boostea a 95-96 °C por diseño antes de que respondan los ventiladores):
+    //  - Tctl >= 100 °C (Tjmax) en cualquier muestra -> aborto inmediato
+    //  - Tctl >= 97 °C sostenido 10 s -> aborto (estacionario pegado al límite)
     public sealed class TelemetrySampler : IDisposable
     {
-        public const float DefaultTempAbortC = 95f;
+        public const float HardTempAbortC     = 100f;
+        public const float SustainedTempC     = 97f;
+        public const int   SustainedSeconds   = 10;
 
         private readonly HardwareMonitor _monitor;
         private readonly TimeSpan _interval;
-        private readonly float _tempAbortC;
-        private readonly Action<float>? _onOverTemp;
+        private readonly Action<float, string>? _onOverTemp;
         private readonly CancellationTokenSource _cts = new();
         private readonly object _lock = new();
 
@@ -29,15 +34,15 @@ namespace Autotuner.Measurement
         private double _powerSum;
         private int _powerSamples;
         private bool _overTempFired;
+        private Stopwatch? _sustainedOver;
 
         public bool OverTempTriggered { get; private set; }
 
         public TelemetrySampler(HardwareMonitor monitor, TimeSpan? interval = null,
-                                float tempAbortC = DefaultTempAbortC, Action<float>? onOverTemp = null)
+                                Action<float, string>? onOverTemp = null)
         {
             _monitor = monitor;
             _interval = interval ?? TimeSpan.FromSeconds(1);
-            _tempAbortC = tempAbortC;
             _onOverTemp = onOverTemp;
         }
 
@@ -65,12 +70,7 @@ namespace Autotuner.Measurement
                 if (s.TctlTemp is float t)
                 {
                     _maxTctl = Math.Max(_maxTctl, t);
-                    if (t > _tempAbortC && !_overTempFired)
-                    {
-                        _overTempFired = true;
-                        OverTempTriggered = true;
-                        _onOverTemp?.Invoke(t);
-                    }
+                    CheckThermalGuard(t);
                 }
                 if (s.PackagePower is float p)
                 {
@@ -80,6 +80,35 @@ namespace Autotuner.Measurement
                 }
                 if (s.MaxCoreClock is float c) _maxClock = Math.Max(_maxClock, c);
             }
+        }
+
+        private void CheckThermalGuard(float t)
+        {
+            if (_overTempFired) return;
+
+            if (t >= HardTempAbortC)
+            {
+                Fire(t, $"Tctl {t:F1} °C >= {HardTempAbortC} °C (Tjmax)");
+                return;
+            }
+
+            if (t >= SustainedTempC)
+            {
+                _sustainedOver ??= Stopwatch.StartNew();
+                if (_sustainedOver.Elapsed.TotalSeconds >= SustainedSeconds)
+                    Fire(t, $"Tctl >= {SustainedTempC} °C sostenido {SustainedSeconds} s (actual {t:F1} °C)");
+            }
+            else
+            {
+                _sustainedOver = null;
+            }
+        }
+
+        private void Fire(float t, string reason)
+        {
+            _overTempFired = true;
+            OverTempTriggered = true;
+            _onOverTemp?.Invoke(t, reason);
         }
 
         public TelemetryAggregate Stop()

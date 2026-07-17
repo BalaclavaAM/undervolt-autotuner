@@ -38,7 +38,7 @@ App de consola C# / .NET 8, tres capas:
 ## Reglas de seguridad (no negociables)
 
 1. Verificar al inicio: proceso elevado (admin), equipo conectado a AC, PawnIO disponible.
-2. Guard térmico: abortar y restaurar offset 0 si la temperatura supera 95°C.
+2. Guard térmico: abortar y restaurar offset 0 si Tctl ≥ 97°C sostenido 10 s, o ≥ 100°C (Tjmax) en cualquier muestra. (Recalibrado 2026-07-17: el umbral original de 95°C instantáneo abortaba corridas sanas en stock — Strix Point boostea a 95-96°C por diseño antes de que respondan los ventiladores.)
 3. Piso duro de offset: -40. Nunca ir más allá.
 4. Restaurar offset 0 al salir (normal o por excepción) — handler en `ProcessExit` y `CancelKeyPress`.
 5. Antes de cada test, avisar al usuario que guarde su trabajo (el equipo puede reiniciarse por diseño).

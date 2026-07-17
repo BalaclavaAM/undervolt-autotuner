@@ -1,0 +1,8 @@
+bin/
+obj/
+logs/
+state.json
+*.user
+
+# Repos de referencia (junctions/clones locales, solo lectura)
+reference/

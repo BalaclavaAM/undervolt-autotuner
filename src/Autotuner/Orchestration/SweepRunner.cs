@@ -275,11 +275,14 @@ namespace Autotuner.Orchestration
         {
             var step = new StepResult { Offset = offset };
 
-            int maxWarmups = firstStep ? 4 : 1;
+            // Solo el primer paso necesita warmups (soak del chasis): los pasos
+            // siguientes arrancan ~3 s después de las corridas del anterior, con
+            // el chasis ya saturado — un warmup ahí son 80 s sin valor.
+            int maxWarmups = firstStep ? 4 : 0;
             int warmupsDone = 0;
             int measuredDone = 0;
             double? lastWarmupSeconds = null;
-            bool soaking = true;
+            bool soaking = maxWarmups > 0;
 
             while (measuredDone < opt.RunsPerStep)
             {

@@ -37,6 +37,7 @@ namespace Autotuner.Measurement
         private Stopwatch? _sustainedOver;
 
         public bool OverTempTriggered { get; private set; }
+        public CpuSnapshot? Latest { get; private set; }
 
         public TelemetrySampler(HardwareMonitor monitor, TimeSpan? interval = null,
                                 Action<float, string>? onOverTemp = null)
@@ -67,6 +68,7 @@ namespace Autotuner.Measurement
             lock (_lock)
             {
                 _samples++;
+                Latest = s;
                 if (s.TctlTemp is float t)
                 {
                     _maxTctl = Math.Max(_maxTctl, t);

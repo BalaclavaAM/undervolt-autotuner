@@ -203,6 +203,20 @@ static class Commands
             return 1;
         }
 
+        // y-cruncher se queda esperando confirmación si no hay RAM física libre
+        // suficiente; mejor fallar rápido acá con un mensaje accionable.
+        long required = YCruncherRunner.EstimateRequiredBytes(size);
+        if (SafetyChecks.PhysicalMemory() is (ulong avail, ulong total))
+        {
+            Console.WriteLine();
+            Console.WriteLine($"Memoria física: {avail / 1024.0 / 1024 / 1024:F1} GiB libres de {total / 1024.0 / 1024 / 1024:F1} GiB (bench {size} necesita ~{required / 1024.0 / 1024 / 1024:F1} GiB).");
+            if ((long)avail < required)
+            {
+                Console.WriteLine("[FALLO] RAM disponible insuficiente — cierra aplicaciones (navegador, etc.) o usa un tamaño menor.");
+                return 1;
+            }
+        }
+
         using var logger = new RunLogger(Paths.LogsDir());
         logger.Log($"bench size={size} label='{label}' exe={exe}");
         logger.Log($"cpu={CpuInfo.Name}");
@@ -227,9 +241,19 @@ static class Commands
         try
         {
             sampler.Start();
-            Console.WriteLine($"Ejecutando y-cruncher bench {size} (Ctrl+C aborta)...");
-            result = YCruncherRunner.RunBench(exe, size, Path.Combine(Paths.LogsDir(), "y-cruncher"),
-                                              line => logger.Log($"ycr| {line}"), cts.Token);
+            Console.WriteLine($"Ejecutando y-cruncher bench {size} (Ctrl+C aborta; salida completa en el log)...");
+            var benchTask = Task.Run(() => YCruncherRunner.RunBench(
+                exe, size, Path.Combine(Paths.LogsDir(), "y-cruncher"),
+                line => logger.Log($"ycr| {line}"), cts.Token));
+
+            // Heartbeat: sin esto la consola queda muda ~1 min y parece un hang.
+            var started = DateTime.Now;
+            while (!benchTask.Wait(TimeSpan.FromSeconds(10)))
+            {
+                var s = sampler.Latest;
+                Console.WriteLine($"  ... {(DateTime.Now - started).TotalSeconds:F0} s | Tctl {s?.TctlTemp:F1} °C | {s?.PackagePower:F1} W | {s?.MaxCoreClock:F0} MHz");
+            }
+            result = benchTask.Result;
         }
         finally
         {

@@ -30,6 +30,23 @@ namespace Autotuner.Measurement
         public static readonly string[] ValidSizes =
             { "25m", "50m", "100m", "250m", "500m", "1b", "2.5b", "5b" };
 
+        // Tope duro contra hangs (prompts inesperados, thrashing): ningún tamaño
+        // soportado debería acercarse a esto en este hardware (1b ≈ 23 s).
+        public static readonly TimeSpan MaxDuration = TimeSpan.FromMinutes(15);
+
+        // RAM estimada en modo RAM: ~4.8 bytes por dígito decimal + overhead fijo.
+        // (Medido: 1b usa ~4.7 GiB de working memory.)
+        public static long EstimateRequiredBytes(string size)
+        {
+            double digits = size.ToLowerInvariant() switch
+            {
+                var s when s.EndsWith("m") => double.Parse(s[..^1], CultureInfo.InvariantCulture) * 1e6,
+                var s when s.EndsWith("b") => double.Parse(s[..^1], CultureInfo.InvariantCulture) * 1e9,
+                _ => 0,
+            };
+            return (long)(digits * 4.8) + 300_000_000;
+        }
+
         public static BenchResult RunBench(
             string exePath, string size, string outputDir,
             Action<string>? onLine, CancellationToken ct)
@@ -46,6 +63,7 @@ namespace Autotuner.Measurement
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                RedirectStandardInput = true,
                 CreateNoWindow = true,
             };
 
@@ -67,6 +85,9 @@ namespace Autotuner.Measurement
             process.Start();
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
+            // stdin cerrado: cualquier prompt inesperado (p.ej. warning de memoria
+            // esperando ENTER) lee EOF en vez de colgar el proceso para siempre.
+            process.StandardInput.Close();
 
             using var reg = ct.Register(() =>
             {
@@ -74,7 +95,13 @@ namespace Autotuner.Measurement
                 try { process.Kill(entireProcessTree: true); } catch { }
             });
 
-            process.WaitForExit();
+            bool timedOut = false;
+            if (!process.WaitForExit((int)MaxDuration.TotalMilliseconds))
+            {
+                timedOut = true;
+                onLine?.Invoke($"[timeout] y-cruncher superó {MaxDuration.TotalMinutes:F0} min — matando el proceso.");
+                try { process.Kill(entireProcessTree: true); } catch { }
+            }
             // Drena los streams async antes de leer el buffer.
             process.WaitForExit();
 
@@ -85,8 +112,8 @@ namespace Autotuner.Measurement
             bool spotOk = spot?.StartsWith("Good through") == true;
             string? valFile = ValFile.Match(raw) is { Success: true } vm ? vm.Groups[1].Value.Trim() : null;
 
-            bool success = !cancelled && process.ExitCode == 0 && comp.HasValue && spotOk;
-            return new BenchResult(success, process.ExitCode, comp, wall, spot, spotOk, valFile, cancelled, raw);
+            bool success = !cancelled && !timedOut && process.ExitCode == 0 && comp.HasValue && spotOk;
+            return new BenchResult(success, process.ExitCode, comp, wall, spot, spotOk, valFile, cancelled || timedOut, raw);
         }
 
         private static double? ParseSeconds(Match m)

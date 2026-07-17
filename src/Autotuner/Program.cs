@@ -1,10 +1,12 @@
-// undervolt-autotuner — Fase 1: spike de control PawnIO/SMU (probe, set, reset).
-// Fase 2: capa de medición (bench = y-cruncher + telemetría + WHEA).
+// undervolt-autotuner
+// Fase 1: control PawnIO/SMU (probe, set, reset)
+// Fase 2: medición (bench = y-cruncher + telemetría + WHEA)
+// Fase 3: orquestación (sweep = barrido 0→piso con plateau + recuperación de crash)
 
-using System.Reflection;
 using Autotuner;
 using Autotuner.Logging;
 using Autotuner.Measurement;
+using Autotuner.Orchestration;
 using Autotuner.Pawn;
 using Autotuner.Telemetry;
 
@@ -17,6 +19,8 @@ return args switch
                              => Commands.Set(offset, confirmed: true),
     ["reset"]                => Commands.Reset(),
     ["bench", .. var rest]   => Commands.Bench(rest),
+    ["sweep", .. var rest]   => Commands.Sweep(rest),
+    ["resume"]               => SweepRunner.Resume(),
     _                        => Commands.Usage(),
 };
 
@@ -24,7 +28,7 @@ static class Commands
 {
     public static int Usage()
     {
-        Console.WriteLine("undervolt-autotuner — Fases 1-2 (control + medición)");
+        Console.WriteLine("undervolt-autotuner — Fases 1-3 (control + medición + orquestación)");
         Console.WriteLine();
         Console.WriteLine("Uso:");
         Console.WriteLine("  autotuner probe                      Valida PawnIO + SMU (solo lectura)");
@@ -33,6 +37,11 @@ static class Commands
         Console.WriteLine("  autotuner bench [--size <S>] [--label <texto>]");
         Console.WriteLine("                                       Benchmark Pi de y-cruncher con telemetría y WHEA");
         Console.WriteLine($"                                       Tamaños: {string.Join(", ", YCruncherRunner.ValidSizes)} (default 1b)");
+        Console.WriteLine("  autotuner sweep [--size <S>] [--floor <N>] [--step <N>] [--runs <N>] [--yes]");
+        Console.WriteLine("                                       Barrido 0→floor: por paso 1 warmup + runs benchmarks → mediana;");
+        Console.WriteLine("                                       para en plateau (<2%), error de cómputo o WHEA. Restaura 0 al salir.");
+        Console.WriteLine("                                       Defaults: --size 2.5b --floor -40 --step -5 --runs 3");
+        Console.WriteLine("  autotuner resume                     Recuperación post-reboot (lo invoca la Scheduled Task)");
         Console.WriteLine();
         Console.WriteLine("Todos los comandos requieren terminal elevada (admin).");
         return 2;
@@ -55,7 +64,7 @@ static class Commands
 
         Console.WriteLine();
         using var smu = new RyzenSmuService();
-        if (!TryInitSmu(smu)) return 1;
+        if (!SmuSession.TryInit(smu)) return 1;
 
         Console.WriteLine();
         Console.WriteLine("Sonda de mailbox MP1 (lectura de registro RSP):");
@@ -92,7 +101,7 @@ static class Commands
 
         Console.WriteLine();
         using var smu = new RyzenSmuService();
-        if (!TryInitSmu(smu)) return 1;
+        if (!SmuSession.TryInit(smu)) return 1;
 
         Console.WriteLine();
         Console.WriteLine("Telemetría antes de aplicar:");
@@ -146,7 +155,7 @@ static class Commands
         Console.WriteLine("  [OK] Proceso elevado (admin)");
 
         using var smu = new RyzenSmuService();
-        if (!TryInitSmu(smu)) return 1;
+        if (!SmuSession.TryInit(smu)) return 1;
 
         var status = smu.SetCoAll(0);
         Console.WriteLine($"SetCoAll(0) → {status}");
@@ -160,8 +169,7 @@ static class Commands
         return 0;
     }
 
-    // Benchmark Pi de y-cruncher con muestreo de telemetría (1 s), guard térmico
-    // de 95 °C y chequeo de eventos WHEA nuevos al terminar. No toca el SMU:
+    // Benchmark suelto con telemetría, guard térmico y WHEA. No toca el SMU:
     // mide el estado actual del CPU, sea stock o con un offset ya aplicado.
     public static int Bench(string[] rest)
     {
@@ -222,96 +230,66 @@ static class Commands
         logger.Log($"cpu={CpuInfo.Name}");
         Console.WriteLine();
         Console.WriteLine($"Log: {logger.FilePath}");
-        Console.WriteLine("Guarda tu trabajo: el equipo queda bajo carga total ~1-3 min y, con offset aplicado, podría reiniciarse.");
+        Console.WriteLine("Guarda tu trabajo: el equipo queda bajo carga total y, con offset aplicado, podría reiniciarse.");
         Console.WriteLine();
 
-        var wheaBaseline = DateTime.Now;
         using var cts = new CancellationTokenSource();
         ConsoleCancelEventHandler cancelHandler = (_, e) => { e.Cancel = true; cts.Cancel(); };
         Console.CancelKeyPress += cancelHandler;
 
-        using var monitor = new HardwareMonitor();
-        using var sampler = new TelemetrySampler(monitor, onOverTemp: (t, reason) =>
-        {
-            logger.LogAndPrint($"[GUARD TÉRMICO] {reason} — abortando benchmark.");
-            cts.Cancel();
-        });
-
-        BenchResult result;
+        MeasuredRun run;
         try
         {
-            sampler.Start();
             Console.WriteLine($"Ejecutando y-cruncher bench {size} (Ctrl+C aborta; salida completa en el log)...");
-            var benchTask = Task.Run(() => YCruncherRunner.RunBench(
-                exe, size, Path.Combine(Paths.LogsDir(), "y-cruncher"),
-                line => logger.Log($"ycr| {line}"), cts.Token));
-
-            // Heartbeat: sin esto la consola queda muda ~1 min y parece un hang.
-            var started = DateTime.Now;
-            while (!benchTask.Wait(TimeSpan.FromSeconds(10)))
-            {
-                var s = sampler.Latest;
-                Console.WriteLine($"  ... {(DateTime.Now - started).TotalSeconds:F0} s | Tctl {s?.TctlTemp:F1} °C | {s?.PackagePower:F1} W | {s?.MaxCoreClock:F0} MHz");
-            }
-            result = benchTask.Result;
+            run = BenchExecutor.Run(exe, size, logger, cts.Token);
         }
         finally
         {
             Console.CancelKeyPress -= cancelHandler;
         }
 
-        var telemetry = sampler.Stop();
-        var wheaEvents = WheaMonitor.GetEventsSince(wheaBaseline);
-
         Console.WriteLine();
         logger.LogAndPrint("Resultado:");
-        logger.LogAndPrint($"  Benchmark:           Pi {size} — {(result.Cancelled ? "CANCELADO" : result.Success ? "OK" : $"FALLO (exit {result.ExitCode})")}");
-        logger.LogAndPrint($"  Tiempo de cómputo:   {FmtSeconds(result.ComputationSeconds)}   <- métrica principal");
-        logger.LogAndPrint($"  Wall time:           {FmtSeconds(result.WallSeconds)}");
-        logger.LogAndPrint($"  Spot check:          {result.SpotCheck ?? "n/d"} [{(result.SpotCheckPassed ? "OK" : "FALLO")}]");
-        logger.LogAndPrint($"  Temp máx (Tctl):     {FmtF(telemetry.MaxTctl, "°C")}{(sampler.OverTempTriggered ? "  [GUARD TÉRMICO DISPARADO]" : "")}");
-        logger.LogAndPrint($"  Potencia máx/prom:   {FmtF(telemetry.MaxPower, "W")} / {FmtF(telemetry.AvgPower, "W")}");
-        logger.LogAndPrint($"  Clock máx:           {FmtF(telemetry.MaxClock, "MHz")}");
-        logger.LogAndPrint($"  Muestras telemetría: {telemetry.Samples}");
-        logger.LogAndPrint($"  Eventos WHEA nuevos: {wheaEvents.Count}");
-        foreach (var ev in wheaEvents)
+        logger.LogAndPrint($"  Benchmark:           Pi {size} — {(run.Bench.Cancelled ? "CANCELADO" : run.Bench.Success ? "OK" : $"FALLO (exit {run.Bench.ExitCode})")}");
+        logger.LogAndPrint($"  Tiempo de cómputo:   {FmtSeconds(run.Bench.ComputationSeconds)}   <- métrica principal");
+        logger.LogAndPrint($"  Wall time:           {FmtSeconds(run.Bench.WallSeconds)}");
+        logger.LogAndPrint($"  Spot check:          {run.Bench.SpotCheck ?? "n/d"} [{(run.Bench.SpotCheckPassed ? "OK" : "FALLO")}]");
+        logger.LogAndPrint($"  Temp máx (Tctl):     {FmtF(run.Telemetry.MaxTctl, "°C")}{(run.OverTemp ? "  [GUARD TÉRMICO DISPARADO]" : "")}");
+        logger.LogAndPrint($"  Potencia máx/prom:   {FmtF(run.Telemetry.MaxPower, "W")} / {FmtF(run.Telemetry.AvgPower, "W")}");
+        logger.LogAndPrint($"  Clock máx:           {FmtF(run.Telemetry.MaxClock, "MHz")}");
+        logger.LogAndPrint($"  Muestras telemetría: {run.Telemetry.Samples}");
+        logger.LogAndPrint($"  Eventos WHEA nuevos: {run.Whea.Count}");
+        foreach (var ev in run.Whea)
             logger.LogAndPrint($"    [{ev.Time:HH:mm:ss}] Id={ev.Id} ({ev.Level}) {ev.Description}");
-        if (result.ValidationFile != null)
-            logger.Log($"validation file: {result.ValidationFile}");
+        if (run.Bench.ValidationFile != null)
+            logger.Log($"validation file: {run.Bench.ValidationFile}");
 
-        bool clean = result.Success && wheaEvents.Count == 0 && !sampler.OverTempTriggered;
         Console.WriteLine();
-        Console.WriteLine(clean
+        Console.WriteLine(run.Clean
             ? "Corrida limpia: sin errores de cómputo ni eventos WHEA."
             : "Corrida NO limpia — revisa el detalle arriba (con offset aplicado esto indica inestabilidad).");
-        return clean ? 0 : 1;
+        return run.Clean ? 0 : 1;
     }
 
-    // Inicializa PawnIO + módulo RyzenSMU y aplica el gate de familia:
-    // este spike es exclusivamente para Strix Point (G14 2025 / Ryzen AI 9 HX 370).
-    private static bool TryInitSmu(RyzenSmuService smu)
+    public static int Sweep(string[] rest)
     {
-        Console.WriteLine("Inicializando PawnIO + módulo RyzenSMU:");
-        if (!smu.Initialize(Assembly.GetExecutingAssembly()))
+        var opt = new SweepOptions();
+        for (int i = 0; i < rest.Length; i++)
         {
-            Console.WriteLine("  [FALLO] No se pudo conectar a PawnIO o cargar el módulo RyzenSMU.bin.");
-            return false;
+            switch (rest[i])
+            {
+                case "--size" when i + 1 < rest.Length:  opt.Size = rest[++i]; break;
+                case "--floor" when i + 1 < rest.Length && int.TryParse(rest[i + 1], out int f): opt.Floor = f; i++; break;
+                case "--step" when i + 1 < rest.Length && int.TryParse(rest[i + 1], out int s):  opt.Step = s; i++; break;
+                case "--runs" when i + 1 < rest.Length && int.TryParse(rest[i + 1], out int r):  opt.RunsPerStep = r; i++; break;
+                case "--yes": opt.SkipConfirm = true; break;
+                default:
+                    Console.WriteLine($"Argumento no reconocido: {rest[i]}");
+                    return Usage();
+            }
         }
-
-        Console.WriteLine($"  Codename SMU:  {smu.CpuCodeName} (familia {smu.Family})");
-        Console.WriteLine($"  Versión SMU:   0x{smu.SmuVersion:X8} ({FormatSmuVersion(smu.SmuVersion)})");
-
-        if (smu.Family != CpuFamily.StrixPoint)
-        {
-            Console.WriteLine($"  [FALLO] Familia {smu.Family} no es StrixPoint — este spike solo soporta el G14 2025 (Ryzen AI 9 HX 370). Abortando.");
-            return false;
-        }
-        Console.WriteLine("  [OK] Familia StrixPoint confirmada.");
-        return true;
+        return SweepRunner.Run(opt);
     }
-
-    private static string FormatSmuVersion(uint v)
-        => $"{(v >> 16) & 0xFF}.{(v >> 8) & 0xFF}.{v & 0xFF}";
 
     private static string FmtSeconds(double? s)
         => s is double d ? $"{d:F3} s" : "n/d";

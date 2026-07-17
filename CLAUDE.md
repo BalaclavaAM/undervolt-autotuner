@@ -30,8 +30,8 @@ App de consola C# / .NET 8, tres capas:
 ### 3. Capa de orquestación (máquina de estados)
 
 - Estado persistido en JSON (`state.json`) ANTES de aplicar cada offset: `{ offsetActual, faseActual, resultados[], timestampInicio }`.
-- **Sweep:** offset 0 → -40 en pasos de -5. Por cada paso: aplicar CO → benchmark y-cruncher → registrar (tiempo, temp máx, potencia, eventos WHEA nuevos, errores de cómputo).
-- **Detección de plateau:** cuando el score deja de mejorar (< 1% vs paso anterior) o empeora, o aparecen WHEA/errores → el límite útil es el paso anterior.
+- **Sweep:** offset 0 → -40 en pasos de -5. Por cada paso: aplicar CO → 1 corrida de warmup descartada (equaliza el estado térmico del chasis) + 3 corridas de y-cruncher → mediana → registrar (mediana, temp máx, potencia, eventos WHEA nuevos, errores de cómputo). (Protocolo calibrado 2026-07-17: el benchmark es térmicamente limitado y la primera corrida con chasis frío es ~5% más rápida.)
+- **Detección de plateau:** cuando la mediana deja de mejorar (< 2% vs paso anterior) o empeora, o aparecen WHEA/errores → el límite útil es el paso anterior. (Umbral recalibrado 2026-07-17: el 1% original es indistinguible del ruido — CV run-to-run medido ~2.3% en caliente.)
 - **Recuperación de crash:** Scheduled Task registrada al inicio del run (librería NuGet `TaskScheduler`). Al arrancar Windows, si `state.json` indica un test en curso → ese offset se marca como fallido, se retoma desde el anterior. (Patrón de referencia: CoreCycler en `./reference/corecycler/`, que implementa resume post-reboot.)
 - **Validación final:** al valor ganador, corrida larga estilo CoreCycler ciclando núcleo por núcleo (1 thread por núcleo físico, donde el boost es más alto y los undervolts fallan primero) con monitoreo WHEA continuo.
 

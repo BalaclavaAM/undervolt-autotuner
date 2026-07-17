@@ -127,14 +127,20 @@ namespace Autotuner.Orchestration
             string conclusion = "";
             try
             {
-                StepResult? prev = null;
+                // El mejor offset es el de mejor mediana entre los limpios; el
+                // sweep para tras 2 pasos consecutivos sin mejora ≥2% sobre él
+                // (un solo cruce del umbral es indistinguible del ruido ~1%).
+                StepResult? best = null;
+                int stepsWithoutImprovement = 0;
+                bool firstStep = true;
+
                 for (int offset = 0; offset >= opt.Floor; offset += opt.Step)
                 {
                     if (cts.IsCancellationRequested)
                     {
                         state.Phase = "aborted";
-                        winner = prev?.Offset;
-                        conclusion = $"Abortado por el usuario en offset {offset}. Último offset estable medido: {FmtOffset(winner)}.";
+                        winner = best?.Offset;
+                        conclusion = $"Abortado por el usuario en offset {offset}. Mejor offset medido: {FmtOffset(winner)}.";
                         break;
                     }
 
@@ -142,8 +148,8 @@ namespace Autotuner.Orchestration
                     if (!SafetyChecks.IsOnAcPower())
                     {
                         state.Phase = "aborted";
-                        winner = prev?.Offset;
-                        conclusion = $"Abortado: el equipo se desconectó de AC antes del offset {offset}. Último estable: {FmtOffset(winner)}.";
+                        winner = best?.Offset;
+                        conclusion = $"Abortado: el equipo se desconectó de AC antes del offset {offset}. Mejor offset medido: {FmtOffset(winner)}.";
                         logger.LogAndPrint(conclusion);
                         break;
                     }
@@ -162,14 +168,15 @@ namespace Autotuner.Orchestration
                     if (status != SmuStatus.OK)
                     {
                         state.Phase = "aborted";
-                        winner = prev?.Offset;
-                        conclusion = $"El SMU rechazó SetCoAll({offset}) ({status}). Último estable: {FmtOffset(winner)}.";
+                        winner = best?.Offset;
+                        conclusion = $"El SMU rechazó SetCoAll({offset}) ({status}). Mejor offset medido: {FmtOffset(winner)}.";
                         logger.LogAndPrint(conclusion);
                         break;
                     }
                     _appliedOffset = offset;
 
-                    var step = RunStep(exe, opt, offset, logger, cts.Token);
+                    var step = RunStep(exe, opt, offset, firstStep, logger, cts.Token);
+                    firstStep = false;
                     state.Results.Add(step);
                     state.CurrentStatus = "idle";
                     state.Save(statePath);
@@ -177,15 +184,15 @@ namespace Autotuner.Orchestration
                     if (cts.IsCancellationRequested)
                     {
                         state.Phase = "aborted";
-                        winner = prev?.Offset;
-                        conclusion = $"Abortado por el usuario durante el offset {offset}. Último estable: {FmtOffset(winner)}.";
+                        winner = best?.Offset;
+                        conclusion = $"Abortado por el usuario durante el offset {offset}. Mejor offset medido: {FmtOffset(winner)}.";
                         break;
                     }
 
                     if (step.Failed)
                     {
                         state.Phase = "done";
-                        winner = prev?.Offset;
+                        winner = best?.Offset;
                         conclusion = offset == 0
                             ? $"El sistema no es estable ni en stock ({step.FailReason}) — revisar hardware antes de continuar."
                             : $"Offset {offset} inestable ({step.FailReason}). Límite útil: {FmtOffset(winner)}.";
@@ -195,29 +202,47 @@ namespace Autotuner.Orchestration
 
                     logger.LogAndPrint($"[offset {offset}] mediana: {step.MedianSeconds:F3} s");
 
-                    if (prev?.MedianSeconds is double pm && step.MedianSeconds is double cm)
+                    // Control de calidad: si las medidas del paso se dispersan >2%,
+                    // el estado térmico no era estable — el dato es sospechoso.
+                    var times = step.Runs.Where(r => !r.IsWarmup && r.Seconds.HasValue).Select(r => r.Seconds!.Value).ToList();
+                    if (times.Count >= 2 && step.MedianSeconds is double med && (times.Max() - times.Min()) / med > 0.02)
+                        logger.LogAndPrint($"[offset {offset}] ADVERTENCIA: dispersión intra-paso {(times.Max() - times.Min()) / med * 100:F1}% (>2%) — dato ruidoso.");
+
+                    if (best?.MedianSeconds is double bm && step.MedianSeconds is double cm)
                     {
-                        double improvement = (pm - cm) / pm;
-                        logger.LogAndPrint($"[offset {offset}] mejora vs offset {prev.Offset}: {improvement * 100:+0.00;-0.00}%");
-                        if (improvement < PlateauThreshold)
+                        double improvement = (bm - cm) / bm;
+                        logger.LogAndPrint($"[offset {offset}] mejora vs mejor (offset {best.Offset}): {improvement * 100:+0.00;-0.00}%");
+                        if (improvement >= PlateauThreshold)
                         {
-                            state.Phase = "done";
-                            winner = prev.Offset;
-                            conclusion = $"Plateau: offset {offset} rinde {improvement * 100:+0.00;-0.00}% vs {prev.Offset} (umbral {PlateauThreshold * 100:F0}%). Límite útil: {winner}.";
-                            logger.LogAndPrint(conclusion);
-                            break;
+                            best = step;
+                            stepsWithoutImprovement = 0;
+                        }
+                        else
+                        {
+                            stepsWithoutImprovement++;
+                            logger.LogAndPrint($"[offset {offset}] sin mejora significativa ({stepsWithoutImprovement}/2 para declarar plateau).");
+                            if (stepsWithoutImprovement >= 2)
+                            {
+                                state.Phase = "done";
+                                winner = best.Offset;
+                                conclusion = $"Plateau confirmado: 2 pasos consecutivos sin mejora ≥{PlateauThreshold * 100:F0}% sobre el offset {best.Offset}. Límite útil: {winner}.";
+                                logger.LogAndPrint(conclusion);
+                                break;
+                            }
                         }
                     }
-
-                    prev = step;
+                    else
+                    {
+                        best = step;  // baseline (offset 0)
+                    }
                 }
 
                 if (state.Phase == "sweep")
                 {
-                    // Loop agotado: llegamos al piso sin fallo ni plateau.
+                    // Loop agotado: llegamos al piso sin fallo ni plateau confirmado.
                     state.Phase = "done";
-                    winner = prev?.Offset;
-                    conclusion = $"Se alcanzó el piso duro {opt.Floor} sin fallos ni plateau. Límite útil: {FmtOffset(winner)} (acotado por el piso).";
+                    winner = best?.Offset;
+                    conclusion = $"Se alcanzó el piso duro {opt.Floor} sin fallos ni plateau confirmado. Límite útil: {FmtOffset(winner)} (acotado por el piso).";
                     logger.LogAndPrint(conclusion);
                 }
             }
@@ -239,19 +264,31 @@ namespace Autotuner.Orchestration
             return state.Phase == "done" ? 0 : 1;
         }
 
-        // 1 warmup (descartado de la mediana, pero cualquier error cuenta como
-        // fallo del offset) + RunsPerStep corridas medidas.
-        private static StepResult RunStep(string exe, SweepOptions opt, int offset,
+        // Warmups descartados de la mediana (pero cualquier error cuenta como
+        // fallo del offset) + RunsPerStep corridas medidas. El primer paso del
+        // sweep hace soak adaptativo: hasta 4 warmups, parando cuando dos
+        // consecutivos difieren <1% (chasis térmicamente saturado). Sin esto la
+        // baseline se mide con chasis frío y sale ~3% rápida de más, enmascarando
+        // la mejora real del undervolt (observado 2026-07-17).
+        private static StepResult RunStep(string exe, SweepOptions opt, int offset, bool firstStep,
                                           RunLogger logger, CancellationToken ct)
         {
             var step = new StepResult { Offset = offset };
 
-            for (int i = 0; i <= opt.RunsPerStep; i++)
+            int maxWarmups = firstStep ? 4 : 1;
+            int warmupsDone = 0;
+            int measuredDone = 0;
+            double? lastWarmupSeconds = null;
+            bool soaking = true;
+
+            while (measuredDone < opt.RunsPerStep)
             {
-                bool isWarmup = i == 0;
+                bool isWarmup = soaking;
                 if (ct.IsCancellationRequested) break;
 
-                string label = isWarmup ? "warmup (descartado)" : $"medida {i}/{opt.RunsPerStep}";
+                string label = isWarmup
+                    ? $"warmup {warmupsDone + 1}/{maxWarmups} (descartado)"
+                    : $"medida {measuredDone + 1}/{opt.RunsPerStep}";
                 logger.LogAndPrint($"[offset {offset}] {label}...");
 
                 var run = BenchExecutor.Run(exe, opt.Size, logger, ct);
@@ -281,6 +318,26 @@ namespace Autotuner.Orchestration
                         run.OverTemp ? "guard térmico" :
                         $"benchmark falló (exit {run.Bench.ExitCode})";
                     break;
+                }
+
+                if (isWarmup)
+                {
+                    warmupsDone++;
+                    double? s = run.Bench.ComputationSeconds;
+                    bool stable = lastWarmupSeconds is double lw && s is double cs && Math.Abs(lw - cs) / lw < 0.01;
+                    lastWarmupSeconds = s;
+                    if (stable || warmupsDone >= maxWarmups)
+                    {
+                        soaking = false;
+                        if (maxWarmups > 1)
+                            logger.LogAndPrint(stable
+                                ? $"[offset {offset}] soak completo: warmups consecutivos difieren <1% — chasis estable."
+                                : $"[offset {offset}] soak: tope de {maxWarmups} warmups alcanzado — continúo con medidas.");
+                    }
+                }
+                else
+                {
+                    measuredDone++;
                 }
             }
 
@@ -315,7 +372,8 @@ namespace Autotuner.Orchestration
 
             using var logger = new RunLogger(Paths.LogsDir());
             int crashed = state.CurrentOffset ?? 0;
-            var lastOk = state.Results.LastOrDefault(r => !r.Failed && r.MedianSeconds.HasValue);
+            var lastOk = state.Results.Where(r => !r.Failed && r.MedianSeconds.HasValue)
+                                      .OrderBy(r => r.MedianSeconds).FirstOrDefault();
 
             state.Results.Add(new StepResult
             {
